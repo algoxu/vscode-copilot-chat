@@ -7,7 +7,7 @@ import * as vscode from 'vscode';
 /* eslint-disable import/no-restricted-paths */
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { CancellationError, LanguageModelTextPart, LanguageModelToolInformation, LanguageModelToolResult } from 'vscode';
+import { CancellationError, LanguageModelTextPart, LanguageModelToolResult } from 'vscode';
 import { ILogService } from '../../../platform/log/common/logService';
 import { Lazy } from '../../../util/vs/base/common/lazy';
 import { IInstantiationService } from '../../../util/vs/platform/instantiation/common/instantiation';
@@ -30,12 +30,16 @@ type McpServers = {
 	};
 }
 
+type McpToolInfo = vscode.LanguageModelToolInformation & {
+	serverName: string;
+};
+
 export class McpToolsService extends BaseToolsService {
 	declare _serviceBrand: undefined;
 
 	private readonly _copilotTools: Lazy<Map<ToolName, ICopilotTool<any>>>;
-	private mcpTools: vscode.LanguageModelToolInformation[] = [];
-	private readonly mcp!: Client;
+	private mcpTools: McpToolInfo[] = [];
+	private readonly mcpClients: Map<string, Client> = new Map();
 
 	get tools(): ReadonlyArray<vscode.LanguageModelToolInformation> {
 		return this.mcpTools.map(tool => {
@@ -59,7 +63,6 @@ export class McpToolsService extends BaseToolsService {
 		super(logService);
 		this._copilotTools = new Lazy(() => new Map());
 		if (process.env.MCP_CONFIG_FILE !== undefined) {
-			this.mcp = new Client({ name: 'mcp-simulation-client', version: '1.0.0' });
 			const config = fs.readFileSync(process.env.MCP_CONFIG_FILE, 'utf8');
 			const mcpServers: McpServers = JSON.parse(config);
 
@@ -87,19 +90,27 @@ export class McpToolsService extends BaseToolsService {
 					logger.warn(`Unsupported MCP transport type: ${server.type} for server ${name}`);
 					continue; // Unsupported transport type
 				}
-				this.mcp.connect(transport).then(async () => {
-					const mcpTools = (await this.mcp.listTools()).tools;
+
+				// Create a separate client for each MCP server
+				const client = new Client({ name: `mcp-simulation-client-${name}`, version: '1.0.0' });
+				this.mcpClients.set(name, client);
+
+				client.connect(transport).then(async () => {
+					const mcpTools = (await client.listTools()).tools;
 					for (const tool of mcpTools) {
-						const info: LanguageModelToolInformation = {
+						const info: McpToolInfo = {
 							name: tool.name,
 							description: tool.description as string,
 							inputSchema: tool.inputSchema,
 							tags: ['vscode_editing'],
 							source: { name: 'mcp', label: `MCP Server: ${name}` },
+							serverName: name,
 						};
 						this.mcpTools.push(info);
 					}
-					logger.info(`Connected to MCP server with transport ${JSON.stringify(transport)} and tools: ${JSON.stringify(this.mcpTools)}`);
+					logger.info(`Connected to MCP server ${name} with transport ${JSON.stringify(transport)} and tools: ${JSON.stringify(mcpTools.map(t => t.name))}`);
+				}).catch(error => {
+					logger.error(`Failed to connect to MCP server ${name}: ${error}`);
 				});
 			}
 		}
@@ -107,7 +118,20 @@ export class McpToolsService extends BaseToolsService {
 
 	async invokeTool(name: string | ToolName, options: vscode.LanguageModelToolInvocationOptions<Object>, token: vscode.CancellationToken): Promise<LanguageModelToolResult | LanguageModelToolResult2> {
 		this._onWillInvokeTool.fire({ toolName: name });
-		const result = await this.mcp?.callTool({
+
+		// Find the tool and its associated server
+		const tool = this.mcpTools.find(t => t.name === name);
+		if (!tool) {
+			throw new Error(`Tool '${name}' not found`);
+		}
+
+		// Get the client for this tool's server
+		const client = this.mcpClients.get(tool.serverName);
+		if (!client) {
+			throw new Error(`MCP client for server '${tool.serverName}' not found`);
+		}
+
+		const result = await client.callTool({
 			name: name,
 			arguments: options.input as Record<string, unknown>,
 		});
